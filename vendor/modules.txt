@@ -39,13 +39,13 @@ github.com/stretchr/powerwalk
 # github.com/urfave/cli v1.22.17
 ## explicit; go 1.11
 github.com/urfave/cli
-# github.com/xyproto/env/v2 v2.5.6
+# github.com/xyproto/env/v2 v2.6.0
 ## explicit; go 1.19
 github.com/xyproto/env/v2
 # github.com/xyproto/heic v1.1.1
 ## explicit; go 1.25.0
 github.com/xyproto/heic
-# golang.org/x/image v0.47.0
+# golang.org/x/image v0.48.0
 ## explicit; go 1.26.0
 golang.org/x/image/bmp
 golang.org/x/image/internal/safemath
@@ -58,11 +58,11 @@ golang.org/x/image/webp
 golang.org/x/net/html
 golang.org/x/net/html/atom
 golang.org/x/net/html/charset
-# golang.org/x/sys v0.49.0
+# golang.org/x/sys v0.50.0
 ## explicit; go 1.26.0
 golang.org/x/sys/unix
 golang.org/x/sys/windows
-# golang.org/x/text v0.43.0
+# golang.org/x/text v0.44.0
 ## explicit; go 1.26.0
 golang.org/x/text/encoding
 golang.org/x/text/encoding/charmap

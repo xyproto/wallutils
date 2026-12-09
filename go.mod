@@ -7,7 +7,7 @@ require (
 	github.com/fatih/color v1.19.0
 	github.com/stretchr/powerwalk v0.0.0-20151124150408-bceb9d014549
 	github.com/urfave/cli v1.22.17
-	github.com/xyproto/env/v2 v2.5.6
+	github.com/xyproto/env/v2 v2.6.0
 	github.com/xyproto/heic v1.1.1
 )
 
@@ -20,9 +20,9 @@ require (
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/russross/blackfriday/v2 v2.1.0 // indirect
-	golang.org/x/image v0.47.0 // indirect
+	golang.org/x/image v0.48.0 // indirect
 	golang.org/x/net v0.55.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	howett.net/plist v1.0.1 // indirect
 )
