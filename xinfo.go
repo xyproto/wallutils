@@ -1,3 +1,5 @@
+//go:build !nox11
+
 package wallutils
 
 // #cgo LDFLAGS: -lX11

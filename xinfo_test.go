@@ -1,3 +1,5 @@
+//go:build cgo && !nox11
+
 package wallutils
 
 import (
