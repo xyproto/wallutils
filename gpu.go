@@ -93,7 +93,7 @@ func collectLSPCI(gpus *[]GPU) error {
 		var alreadyThere bool
 		for _, line := range lines {
 			trimmedLine := strings.TrimSpace(line)
-			if strings.Contains(trimmedLine, " VGA ") {
+			if !strings.HasPrefix(line, "\t") && strings.Contains(trimmedLine, " VGA ") {
 				fields := strings.SplitN(trimmedLine, "VGA", 2)
 				pciName := strings.TrimSpace(fields[0])
 				gpu.Bus = pciName
@@ -102,7 +102,7 @@ func collectLSPCI(gpus *[]GPU) error {
 					gpu.VGA = true
 				}
 				fields = strings.SplitN(fields[1], ":", 2)
-				if len(fields) == 0 {
+				if len(fields) < 2 {
 					gpu.Name = "-"
 				} else {
 					description := strings.TrimSpace(fields[1])
