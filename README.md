@@ -191,6 +191,6 @@ This should refresh the wallpaper.
 
 ## General info
 
-* Version: 5.14.5
+* Version: 5.14.6
 * License: BSD-3
 * Author: Alexander F. Rødseth &lt;xyproto@archlinux.org&gt;
