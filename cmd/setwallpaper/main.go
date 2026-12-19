@@ -166,7 +166,7 @@ func main() {
 		cli.StringFlag{
 			Name:  "mode, m",
 			Value: "stretch", // the default value
-			Usage: "wallpaper mode (stretch | center | tile | scale) \n\t+ modes specific to the currently running DE/WM",
+			Usage: "wallpaper mode (stretch | center | tile | scale) \n\t+ modes specific to the currently running DE/WM \n\t(dwl/Tiny Hat: center | tile | fill | stretch | fit | left, where left shows a small image to the left)",
 		},
 		cli.StringFlag{
 			Name:  "download, d",
