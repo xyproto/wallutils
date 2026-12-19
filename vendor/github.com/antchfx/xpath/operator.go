@@ -1,18 +1,16 @@
 package xpath
 
-import (
-	"strconv"
-)
+import "math"
 
 // The XPath number operator function list.
 
 type logical func(iterator, string, interface{}, interface{}) bool
 
 var logicalFuncs = [][]logical{
-	{cmpBooleanBoolean, nil, nil, nil},
-	{nil, cmpNumericNumeric, cmpNumericString, cmpNumericNodeSet},
-	{nil, cmpStringNumeric, cmpStringString, cmpStringNodeSet},
-	{nil, cmpNodeSetNumeric, cmpNodeSetString, cmpNodeSetNodeSet},
+	{cmpBooleanBoolean, cmpBooleanNumeric, cmpBooleanString, cmpBooleanNodeSet},
+	{cmpNumberBoolean, cmpNumericNumeric, cmpNumericString, cmpNumericNodeSet},
+	{cmpStringBoolean, cmpStringNumeric, cmpStringString, cmpStringNodeSet},
+	{cmpNodeSetBoolean, cmpNodeSetNumeric, cmpNodeSetString, cmpNodeSetNodeSet},
 }
 
 // number vs number
@@ -39,28 +37,45 @@ func cmpStringStringF(op string, a, b string) bool {
 	switch op {
 	case "=":
 		return a == b
-	case ">":
-		return a > b
-	case "<":
-		return a < b
-	case ">=":
-		return a >= b
-	case "<=":
-		return a <= b
 	case "!=":
 		return a != b
+	case ">", "<", ">=", "<=":
+		return cmpNumberNumberF(op, stringToNumber(a), stringToNumber(b))
 	}
 	return false
 }
 
 func cmpBooleanBooleanF(op string, a, b bool) bool {
 	switch op {
+	case "=":
+		return a == b
+	case "!=":
+		return a != b
 	case "or":
 		return a || b
 	case "and":
 		return a && b
+	case ">", "<", ">=", "<=":
+		// relational operators compare booleans as numbers (REC 3.4)
+		x, y := 0.0, 0.0
+		if a {
+			x = 1.0
+		}
+		if b {
+			y = 1.0
+		}
+		return cmpNumberNumberF(op, x, y)
 	}
 	return false
+}
+
+func cmpNumberBoolean(t iterator, op string, m, n interface{}) bool {
+	a := m.(float64)
+	b := 0.0
+	if n.(bool) {
+		b = 1.0
+	}
+	return cmpNumericNumeric(t, op, a, b)
 }
 
 func cmpNumericNumeric(t iterator, op string, m, n interface{}) bool {
@@ -72,31 +87,27 @@ func cmpNumericNumeric(t iterator, op string, m, n interface{}) bool {
 func cmpNumericString(t iterator, op string, m, n interface{}) bool {
 	a := m.(float64)
 	b := n.(string)
-	num, err := strconv.ParseFloat(b, 64)
-	if err != nil {
-		panic(err)
-	}
-	return cmpNumberNumberF(op, a, num)
+	return cmpNumberNumberF(op, a, stringToNumber(b))
 }
 
 func cmpNumericNodeSet(t iterator, op string, m, n interface{}) bool {
 	a := m.(float64)
 	b := n.(query)
-
 	for {
 		node := b.Select(t)
 		if node == nil {
 			break
 		}
-		num, err := strconv.ParseFloat(node.Value(), 64)
-		if err != nil {
-			panic(err)
-		}
-		if cmpNumberNumberF(op, a, num) {
+		if cmpNumberNumberF(op, a, stringToNumber(node.Value())) {
 			return true
 		}
 	}
 	return false
+}
+
+// A node-set compared with a boolean is converted to a boolean (REC 3.4).
+func cmpNodeSetBoolean(t iterator, op string, m, n interface{}) bool {
+	return cmpBooleanBooleanF(op, asBool(t, m), n.(bool))
 }
 
 func cmpNodeSetNumeric(t iterator, op string, m, n interface{}) bool {
@@ -107,11 +118,7 @@ func cmpNodeSetNumeric(t iterator, op string, m, n interface{}) bool {
 		if node == nil {
 			break
 		}
-		num, err := strconv.ParseFloat(node.Value(), 64)
-		if err != nil {
-			panic(err)
-		}
-		if cmpNumberNumberF(op, num, b) {
+		if cmpNumberNumberF(op, stringToNumber(node.Value()), b) {
 			return true
 		}
 	}
@@ -126,7 +133,7 @@ func cmpNodeSetString(t iterator, op string, m, n interface{}) bool {
 		if node == nil {
 			break
 		}
-		if cmpStringStringF(op, b, node.Value()) {
+		if cmpStringStringF(op, node.Value(), b) {
 			return true
 		}
 	}
@@ -160,14 +167,19 @@ func cmpNodeSetNodeSet(t iterator, op string, m, n interface{}) bool {
 	}
 }
 
+func cmpStringBoolean(t iterator, op string, m, n interface{}) bool {
+	a := stringToNumber(m.(string))
+	b := 0.0
+	if n.(bool) {
+		b = 1.0
+	}
+	return cmpNumericNumeric(t, op, a, b)
+}
+
 func cmpStringNumeric(t iterator, op string, m, n interface{}) bool {
 	a := m.(string)
 	b := n.(float64)
-	num, err := strconv.ParseFloat(a, 64)
-	if err != nil {
-		panic(err)
-	}
-	return cmpNumberNumberF(op, b, num)
+	return cmpNumberNumberF(op, stringToNumber(a), b)
 }
 
 func cmpStringString(t iterator, op string, m, n interface{}) bool {
@@ -197,10 +209,35 @@ func cmpBooleanBoolean(t iterator, op string, m, n interface{}) bool {
 	return cmpBooleanBooleanF(op, a, b)
 }
 
+func cmpBooleanNumeric(t iterator, op string, m, n interface{}) bool {
+	a := 0.0
+	if m.(bool) {
+		a = 1.0
+	}
+	b := n.(float64)
+	return cmpNumberNumberF(op, a, b)
+}
+
+func cmpBooleanString(t iterator, op string, m, n interface{}) bool {
+	a := 0.0
+	if m.(bool) {
+		a = 1.0
+	}
+	b := stringToNumber(n.(string))
+	return cmpNumberNumberF(op, a, b)
+}
+
+func cmpBooleanNodeSet(t iterator, op string, m, n interface{}) bool {
+	return cmpBooleanBooleanF(op, m.(bool), asBool(t, n))
+}
+
 // eqFunc is an `=` operator.
 func eqFunc(t iterator, m, n interface{}) interface{} {
 	t1 := getXPathType(m)
 	t2 := getXPathType(n)
+	if t1 == xpathResultType.Boolean || t2 == xpathResultType.Boolean {
+		return asBool(t, m) == asBool(t, n)
+	}
 	return logicalFuncs[t1][t2](t, "=", m, n)
 }
 
@@ -236,6 +273,9 @@ func leFunc(t iterator, m, n interface{}) interface{} {
 func neFunc(t iterator, m, n interface{}) interface{} {
 	t1 := getXPathType(m)
 	t2 := getXPathType(n)
+	if t1 == xpathResultType.Boolean || t2 == xpathResultType.Boolean {
+		return asBool(t, m) != asBool(t, n)
+	}
 	return logicalFuncs[t1][t2](t, "!=", m, n)
 }
 
@@ -283,6 +323,7 @@ var divFunc = func(t iterator, m, n interface{}) interface{} {
 // modFunc is an 'MOD' operator.
 var modFunc = func(t iterator, m, n interface{}) interface{} {
 	return numericExpr(t, m, n, func(a, b float64) float64 {
-		return float64(int(a) % int(b))
+		// XPath 1.0 REC §3.5: truncating IEEE remainder; mod by zero is NaN.
+		return math.Mod(a, b)
 	})
 }

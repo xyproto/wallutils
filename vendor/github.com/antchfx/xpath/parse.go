@@ -299,17 +299,11 @@ Loop:
 
 // UnaryExpr ::= UnionExpr | '-' UnaryExpr
 func (p *parser) parseUnaryExpr(n node) node {
-	minus := false
-	// ignore '-' sequence
-	for p.r.typ == itemMinus {
+	if p.r.typ == itemMinus {
 		p.next()
-		minus = !minus
+		return newOperatorNode("*", p.parseUnaryExpr(n), newOperandNode(float64(-1)))
 	}
-	opnd := p.parseUnionExpr(n)
-	if minus {
-		opnd = newOperatorNode("*", opnd, newOperandNode(float64(-1)))
-	}
-	return opnd
+	return p.parseUnionExpr(n)
 }
 
 // UnionExpr ::= PathExpr | UnionExpr '|' PathExpr
@@ -350,7 +344,7 @@ func (p *parser) parsePathExpr(n node) node {
 // FilterExpr ::= PrimaryExpr | FilterExpr Predicate
 func (p *parser) parseFilterExpr(n node) node {
 	opnd := p.parsePrimaryExpr(n)
-	if p.r.typ == itemLBracket {
+	for p.r.typ == itemLBracket {
 		opnd = newFilterNode(opnd, p.parsePredicate(opnd))
 	}
 	return opnd
@@ -440,6 +434,9 @@ func (p *parser) parseStep(n node) (opnd node) {
 
 // Expr ::= '(' Step ("," Step)* ')'
 func (p *parser) parseSequence(n node) (opnd node) {
+	if p.d = p.d + 1; p.d > 200 {
+		panic("the xpath query is too complex(depth > 200)")
+	}
 	p.skipItem(itemLParens)
 	opnd = p.parseStep(n)
 	for {
@@ -451,6 +448,7 @@ func (p *parser) parseSequence(n node) (opnd node) {
 		opnd = newOperatorNode("|", opnd, opnd2)
 	}
 	p.skipItem(itemRParens)
+	p.d--
 	return opnd
 }
 
@@ -903,8 +901,12 @@ func (s *scanner) scanName() string {
 }
 
 func isName(r rune) bool {
+	// '*' is not a name character (XPath 1.0 §3.7): a NCName immediately followed by '*'
+	// (e.g. `price*0.01`) must be scanned as name · MultiplyOperator · number, not as a single
+	// name "price*0.01". The '*' of a namespace wildcard (`prefix:*`) is handled explicitly in the
+	// scanner (the ':' branch, `if s.curr == '*'`), so dropping it here does not affect that case.
 	return string(r) != ":" && string(r) != "/" &&
-		(unicode.Is(first, r) || unicode.Is(second, r) || string(r) == "*")
+		(unicode.Is(first, r) || unicode.Is(second, r))
 }
 
 func isDigit(r rune) bool {

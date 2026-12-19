@@ -14,6 +14,7 @@ func (options ParserOptions) apply(parser *parser) {
 	if options.Decoder != nil {
 		(*options.Decoder).apply(parser.decoder)
 	}
+	parser.cacheConvertedInput()
 }
 
 // DecoderOptions implement the very same options than the standard

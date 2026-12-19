@@ -6,6 +6,7 @@ package xmlquery
 import (
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/antchfx/xpath"
 )
@@ -53,11 +54,13 @@ func getCurrentNode(it *xpath.NodeIterator) *Node {
 			Data: n.Value(),
 		}
 		return &Node{
-			Parent:     n.curr,
-			Type:       AttributeNode,
-			Data:       n.LocalName(),
-			FirstChild: childNode,
-			LastChild:  childNode,
+			Parent:       n.curr,
+			Type:         AttributeNode,
+			Data:         n.LocalName(),
+			Prefix:       n.Prefix(),
+			NamespaceURI: n.NamespaceURL(),
+			FirstChild:   childNode,
+			LastChild:    childNode,
 		}
 	}
 	return n.curr
@@ -205,8 +208,10 @@ func (x *NodeNavigator) Value() string {
 			return x.curr.Attr[x.attr].Value
 		}
 		return x.curr.InnerText()
-	case TextNode:
+	case TextNode, CharDataNode:
 		return x.curr.Data
+	case DocumentNode:
+		return x.curr.InnerText()
 	}
 	return ""
 }
@@ -218,6 +223,7 @@ func (x *NodeNavigator) Copy() xpath.NodeNavigator {
 
 func (x *NodeNavigator) MoveToRoot() {
 	x.curr = x.root
+	x.attr = -1
 }
 
 func (x *NodeNavigator) MoveToParent() bool {
@@ -232,15 +238,21 @@ func (x *NodeNavigator) MoveToParent() bool {
 }
 
 func (x *NodeNavigator) MoveToNextAttribute() bool {
-	if x.attr >= len(x.curr.Attr)-1 {
-		return false
+	for i := x.attr + 1; i < len(x.curr.Attr); i++ {
+		name := x.curr.Attr[i].Name
+		// xmlns declarations belong to the XPath namespace axis, not @*.
+		if name.Space == "xmlns" || (name.Space == "" && name.Local == "xmlns") {
+			continue
+		}
+		x.attr = i
+		return true
 	}
-	x.attr++
-	return true
+	return false
 }
 
 func (x *NodeNavigator) MoveToChild() bool {
 	if x.attr != -1 {
+		x.attr = -1
 		return false
 	}
 	if node := x.curr.FirstChild; node != nil {
@@ -251,7 +263,10 @@ func (x *NodeNavigator) MoveToChild() bool {
 }
 
 func (x *NodeNavigator) MoveToFirst() bool {
-	if x.attr != -1 || x.curr.PrevSibling == nil {
+	if x.attr != -1 {
+		x.attr = -1
+		return false
+	} else if x.curr.PrevSibling == nil {
 		return false
 	}
 	for {
@@ -270,6 +285,7 @@ func (x *NodeNavigator) String() string {
 
 func (x *NodeNavigator) MoveToNext() bool {
 	if x.attr != -1 {
+		x.attr = -1
 		return false
 	}
 	for node := x.curr.NextSibling; node != nil; node = x.curr.NextSibling {
@@ -283,6 +299,7 @@ func (x *NodeNavigator) MoveToNext() bool {
 
 func (x *NodeNavigator) MoveToPrevious() bool {
 	if x.attr != -1 {
+		x.attr = -1
 		return false
 	}
 	for node := x.curr.PrevSibling; node != nil; node = x.curr.PrevSibling {
@@ -303,4 +320,11 @@ func (x *NodeNavigator) MoveTo(other xpath.NodeNavigator) bool {
 	x.curr = node.curr
 	x.attr = node.attr
 	return true
+}
+
+func (x *NodeNavigator) Identity() uint64 {
+	if x.attr != -1 {
+		return uint64(uintptr(unsafe.Pointer(&x.curr.Attr[x.attr])))
+	}
+	return uint64(uintptr(unsafe.Pointer(x.curr)))
 }

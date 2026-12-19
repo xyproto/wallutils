@@ -2,10 +2,12 @@ package xpath
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"reflect"
-	"strconv"
+	"sort"
+	"sync"
 )
 
 // The return type of the XPath expression.
@@ -148,6 +150,8 @@ type ancestorQuery struct {
 	iterator func() NodeNavigator
 	table    map[uint64]bool
 	pos      int
+	context  NodeNavigator
+	size     int
 
 	Self      bool
 	Input     query
@@ -155,10 +159,6 @@ type ancestorQuery struct {
 }
 
 func (a *ancestorQuery) Select(t iterator) NodeNavigator {
-	if a.table == nil {
-		a.table = make(map[uint64]bool)
-	}
-
 	for {
 		if a.iterator == nil {
 			node := a.Input.Select(t)
@@ -169,6 +169,8 @@ func (a *ancestorQuery) Select(t iterator) NodeNavigator {
 			a.pos = 0
 			first := true
 			node = node.Copy()
+			a.context = node.Copy()
+			a.size = -1
 			a.iterator = func() NodeNavigator {
 				if first {
 					first = false
@@ -186,9 +188,7 @@ func (a *ancestorQuery) Select(t iterator) NodeNavigator {
 		}
 
 		for node := a.iterator(); node != nil; node = a.iterator() {
-			node_id := getHashCode(node.Copy())
-			if _, ok := a.table[node_id]; !ok {
-				a.table[node_id] = true
+			if firstVisit(&a.table, node) {
 				// Increase position for each matched node in current input context
 				a.pos++
 				return node
@@ -229,10 +229,35 @@ func (a *ancestorQuery) position() int {
 	return a.pos
 }
 
+// contextSize returns the number of nodes the query selects on the
+// ancestor or ancestor-or-self axis of the current context node.
+func (a *ancestorQuery) contextSize() int {
+	if a.context == nil {
+		return 0
+	}
+	if a.size >= 0 {
+		return a.size
+	}
+	a.size = 0
+	node := a.context.Copy()
+	if a.Self && a.Predicate(node) {
+		a.size++
+	}
+	for node.MoveToParent() {
+		if a.Predicate(node) {
+			a.size++
+		}
+	}
+	return a.size
+}
+
 // attributeQuery is an XPath attribute node query.(@*)
 type attributeQuery struct {
 	name     string
+	posit    int
 	iterator func() NodeNavigator
+	context  NodeNavigator
+	size     int
 
 	Input     query
 	Predicate func(NodeNavigator) bool
@@ -241,11 +266,18 @@ type attributeQuery struct {
 func (a *attributeQuery) Select(t iterator) NodeNavigator {
 	for {
 		if a.iterator == nil {
+			a.posit = 0
 			node := a.Input.Select(t)
 			if node == nil {
 				return nil
 			}
+			if node.NodeType() == AttributeNode {
+				// An attribute node has no attributes.
+				continue
+			}
 			node = node.Copy()
+			a.context = node.Copy()
+			a.size = -1
 			a.iterator = func() NodeNavigator {
 				for {
 					onAttr := node.MoveToNextAttribute()
@@ -260,6 +292,7 @@ func (a *attributeQuery) Select(t iterator) NodeNavigator {
 		}
 
 		if node := a.iterator(); node != nil {
+			a.posit++
 			return node
 		}
 		a.iterator = nil
@@ -286,6 +319,30 @@ func (a *attributeQuery) ValueType() resultType {
 
 func (a *attributeQuery) Properties() queryProp {
 	return queryProps.Merge
+}
+
+// position returns a position of current NodeNavigator.
+func (a *attributeQuery) position() int {
+	return a.posit
+}
+
+// contextSize returns the number of nodes the query selects on the
+// attribute axis of the current context node.
+func (a *attributeQuery) contextSize() int {
+	if a.context == nil {
+		return 0
+	}
+	if a.size >= 0 {
+		return a.size
+	}
+	a.size = 0
+	node := a.context.Copy()
+	for node.MoveToNextAttribute() {
+		if a.Predicate(node) {
+			a.size++
+		}
+	}
+	return a.size
 }
 
 // childQuery is an XPath child node query.(child::*)
@@ -428,6 +485,9 @@ type descendantQuery struct {
 	iterator func() NodeNavigator
 	posit    int
 	level    int
+	table    map[uint64]bool
+	context  NodeNavigator
+	size     int
 
 	Self      bool
 	Input     query
@@ -443,6 +503,8 @@ func (d *descendantQuery) Select(t iterator) NodeNavigator {
 				return nil
 			}
 			node = node.Copy()
+			d.context = node.Copy()
+			d.size = -1
 			d.level = 0
 			first := true
 			d.iterator = func() NodeNavigator {
@@ -475,9 +537,11 @@ func (d *descendantQuery) Select(t iterator) NodeNavigator {
 			}
 		}
 
-		if node := d.iterator(); node != nil {
-			d.posit++
-			return node
+		for node := d.iterator(); node != nil; node = d.iterator() {
+			if firstVisit(&d.table, node) {
+				d.posit++
+				return node
+			}
 		}
 		d.iterator = nil
 	}
@@ -486,6 +550,7 @@ func (d *descendantQuery) Select(t iterator) NodeNavigator {
 func (d *descendantQuery) Evaluate(t iterator) interface{} {
 	d.Input.Evaluate(t)
 	d.iterator = nil
+	d.table = nil
 	return d
 }
 
@@ -500,6 +565,39 @@ func (d *descendantQuery) position() int {
 
 func (d *descendantQuery) depth() int {
 	return d.level
+}
+
+// contextSize returns the number of nodes the query selects on the
+// descendant or descendant-or-self axis of the current context node.
+func (d *descendantQuery) contextSize() int {
+	if d.context == nil {
+		return 0
+	}
+	if d.size >= 0 {
+		return d.size
+	}
+	d.size = 0
+	node := d.context.Copy()
+	if d.Self && d.Predicate(node) {
+		d.size++
+	}
+	level := 0
+	for {
+		if node.MoveToChild() {
+			level++
+		} else {
+			for level > 0 && !node.MoveToNext() {
+				node.MoveToParent()
+				level--
+			}
+			if level == 0 {
+				return d.size
+			}
+		}
+		if d.Predicate(node) {
+			d.size++
+		}
+	}
 }
 
 func (d *descendantQuery) Clone() query {
@@ -518,6 +616,9 @@ func (d *descendantQuery) Properties() queryProp {
 type followingQuery struct {
 	posit    int
 	iterator func() NodeNavigator
+	table    map[uint64]bool
+	context  NodeNavigator
+	size     int
 
 	Input     query
 	Sibling   bool // The matching sibling node of current node.
@@ -533,6 +634,8 @@ func (f *followingQuery) Select(t iterator) NodeNavigator {
 				return nil
 			}
 			node = node.Copy()
+			f.context = node.Copy()
+			f.size = -1
 			if f.Sibling {
 				f.iterator = func() NodeNavigator {
 					for {
@@ -563,7 +666,7 @@ func (f *followingQuery) Select(t iterator) NodeNavigator {
 							t.Current().MoveTo(node)
 						}
 						if node := q.Select(t); node != nil {
-							f.posit = q.posit
+							f.posit++
 							return node
 						}
 						q = nil
@@ -572,8 +675,10 @@ func (f *followingQuery) Select(t iterator) NodeNavigator {
 			}
 		}
 
-		if node := f.iterator(); node != nil {
-			return node
+		for node := f.iterator(); node != nil; node = f.iterator() {
+			if firstVisit(&f.table, node) {
+				return node
+			}
 		}
 		f.iterator = nil
 	}
@@ -581,6 +686,9 @@ func (f *followingQuery) Select(t iterator) NodeNavigator {
 
 func (f *followingQuery) Evaluate(t iterator) interface{} {
 	f.Input.Evaluate(t)
+	f.iterator = nil
+	f.posit = 0
+	f.table = nil
 	return f
 }
 
@@ -589,6 +697,9 @@ func (f *followingQuery) Test(n NodeNavigator) bool {
 }
 
 func (f *followingQuery) Clone() query {
+	if f.Input == nil {
+		return &followingQuery{Sibling: f.Sibling, Predicate: f.Predicate}
+	}
 	return &followingQuery{Input: f.Input.Clone(), Sibling: f.Sibling, Predicate: f.Predicate}
 }
 
@@ -604,10 +715,59 @@ func (f *followingQuery) position() int {
 	return f.posit
 }
 
+// contextSize returns the number of nodes the query selects on the
+// following or following-sibling axis of the current context node.
+func (f *followingQuery) contextSize() int {
+	if f.context == nil {
+		return 0
+	}
+	if f.size >= 0 {
+		return f.size
+	}
+	f.size = 0
+	node := f.context.Copy()
+	if f.Sibling {
+		for node.MoveToNext() {
+			if f.Predicate(node) {
+				f.size++
+			}
+		}
+		return f.size
+	}
+	for {
+		for !node.MoveToNext() {
+			if !node.MoveToParent() {
+				return f.size
+			}
+		}
+		// Count node and its descendants.
+		level := 0
+		for {
+			if f.Predicate(node) {
+				f.size++
+			}
+			if node.MoveToChild() {
+				level++
+				continue
+			}
+			for level > 0 && !node.MoveToNext() {
+				node.MoveToParent()
+				level--
+			}
+			if level == 0 {
+				break
+			}
+		}
+	}
+}
+
 // precedingQuery is an XPath preceding node query.(preceding::*)
 type precedingQuery struct {
 	iterator  func() NodeNavigator
 	posit     int
+	table     map[uint64]bool
+	context   NodeNavigator
+	size      int
 	Input     query
 	Sibling   bool // The matching sibling node of current node.
 	Predicate func(NodeNavigator) bool
@@ -622,6 +782,8 @@ func (p *precedingQuery) Select(t iterator) NodeNavigator {
 				return nil
 			}
 			node = node.Copy()
+			p.context = node.Copy()
+			p.size = -1
 			if p.Sibling {
 				p.iterator = func() NodeNavigator {
 					for {
@@ -635,34 +797,38 @@ func (p *precedingQuery) Select(t iterator) NodeNavigator {
 					}
 				}
 			} else {
-				var q query
+				// nodes holds the matching nodes of the current preceding
+				// subtree in document order; they are returned from the end
+				// so that the axis is walked in reverse document order.
+				var nodes []NodeNavigator
 				p.iterator = func() NodeNavigator {
-					for {
-						if q == nil {
-							for !node.MoveToPrevious() {
-								if !node.MoveToParent() {
-									return nil
-								}
-								p.posit = 0
+					for len(nodes) == 0 {
+						for !node.MoveToPrevious() {
+							if !node.MoveToParent() {
+								return nil
 							}
-							q = &descendantQuery{
-								Self:      true,
-								Input:     &contextQuery{},
-								Predicate: p.Predicate,
-							}
-							t.Current().MoveTo(node)
 						}
-						if node := q.Select(t); node != nil {
-							p.posit++
-							return node
+						q := &descendantQuery{
+							Self:      true,
+							Input:     &contextQuery{},
+							Predicate: p.Predicate,
 						}
-						q = nil
+						t.Current().MoveTo(node)
+						for n := q.Select(t); n != nil; n = q.Select(t) {
+							nodes = append(nodes, n.Copy())
+						}
 					}
+					n := nodes[len(nodes)-1]
+					nodes = nodes[:len(nodes)-1]
+					p.posit++
+					return n
 				}
 			}
 		}
-		if node := p.iterator(); node != nil {
-			return node
+		for node := p.iterator(); node != nil; node = p.iterator() {
+			if firstVisit(&p.table, node) {
+				return node
+			}
 		}
 		p.iterator = nil
 	}
@@ -670,6 +836,9 @@ func (p *precedingQuery) Select(t iterator) NodeNavigator {
 
 func (p *precedingQuery) Evaluate(t iterator) interface{} {
 	p.Input.Evaluate(t)
+	p.iterator = nil
+	p.posit = 0
+	p.table = nil
 	return p
 }
 
@@ -678,6 +847,9 @@ func (p *precedingQuery) Test(n NodeNavigator) bool {
 }
 
 func (p *precedingQuery) Clone() query {
+	if p.Input == nil {
+		return &precedingQuery{Sibling: p.Sibling, Predicate: p.Predicate}
+	}
 	return &precedingQuery{Input: p.Input.Clone(), Sibling: p.Sibling, Predicate: p.Predicate}
 }
 
@@ -693,10 +865,60 @@ func (p *precedingQuery) position() int {
 	return p.posit
 }
 
+// contextSize returns the number of nodes the query selects on the
+// preceding or preceding-sibling axis of the current context node.
+func (p *precedingQuery) contextSize() int {
+	if p.context == nil {
+		return 0
+	}
+	if p.size >= 0 {
+		return p.size
+	}
+	p.size = 0
+	node := p.context.Copy()
+	if p.Sibling {
+		for node.MoveToPrevious() {
+			if p.Predicate(node) {
+				p.size++
+			}
+		}
+		return p.size
+	}
+	for {
+		for !node.MoveToPrevious() {
+			if !node.MoveToParent() {
+				return p.size
+			}
+		}
+		// Count node and its descendants.
+		level := 0
+		for {
+			if p.Predicate(node) {
+				p.size++
+			}
+			if node.MoveToChild() {
+				level++
+				continue
+			}
+			for level > 0 && !node.MoveToNext() {
+				node.MoveToParent()
+				level--
+			}
+			if level == 0 {
+				break
+			}
+		}
+	}
+}
+
 // parentQuery is an XPath parent node query.(parent::*)
 type parentQuery struct {
 	Input     query
 	Predicate func(NodeNavigator) bool
+
+	// table holds the parents already returned, so that siblings in the
+	// input do not yield the same parent node more than once.
+	table map[uint64]bool
 }
 
 func (p *parentQuery) Select(t iterator) NodeNavigator {
@@ -707,6 +929,9 @@ func (p *parentQuery) Select(t iterator) NodeNavigator {
 		}
 		node = node.Copy()
 		if node.MoveToParent() && p.Predicate(node) {
+			if !firstVisit(&p.table, node) {
+				continue
+			}
 			return node
 		}
 	}
@@ -714,6 +939,8 @@ func (p *parentQuery) Select(t iterator) NodeNavigator {
 
 func (p *parentQuery) Evaluate(t iterator) interface{} {
 	p.Input.Evaluate(t)
+	// Reset the table when re-evaluating to ensure clean state
+	p.table = nil
 	return p
 }
 
@@ -731,6 +958,13 @@ func (p *parentQuery) Properties() queryProp {
 
 func (p *parentQuery) Test(n NodeNavigator) bool {
 	return p.Predicate(n)
+}
+
+// contextSize returns the number of nodes the query selects on the parent
+// axis of the current context node. A context node has at most one parent,
+// and a predicate is only evaluated for a parent that was selected.
+func (p *parentQuery) contextSize() int {
+	return 1
 }
 
 // selfQuery is an Self node query.(self::*)
@@ -761,6 +995,13 @@ func (s *selfQuery) Test(n NodeNavigator) bool {
 	return s.Predicate(n)
 }
 
+// contextSize returns the number of nodes the query selects on the self
+// axis of the current context node, which is only evaluated for a node that
+// was selected.
+func (s *selfQuery) contextSize() int {
+	return 1
+}
+
 func (s *selfQuery) Clone() query {
 	return &selfQuery{Input: s.Input.Clone(), Predicate: s.Predicate}
 }
@@ -777,13 +1018,30 @@ func (s *selfQuery) Properties() queryProp {
 type filterQuery struct {
 	Input      query
 	Predicate  query
-	NoPosition bool
+	Positional bool
 
 	posit    int
 	positmap map[int]int
+	ctx      NodeNavigator
+}
+
+// positionIterator is the iterator a positional predicate is evaluated with.
+// When the predicate filters the result of an earlier predicate or of a
+// parenthesized expression, valid is set and pos is the position of the
+// current node within that node-set, which position() must report.
+// input is the query the predicate filters, which last() asks for the
+// context size.
+type positionIterator struct {
+	iterator
+	pos   int
+	valid bool
+	input query
 }
 
 func (f *filterQuery) do(t iterator) bool {
+	if f.Positional {
+		t = positionIterator{iterator: t, pos: getNodePosition(f.Input), input: f.Input}
+	}
 	val := reflect.ValueOf(f.Predicate.Evaluate(t))
 	switch val.Kind() {
 	case reflect.Bool:
@@ -792,7 +1050,7 @@ func (f *filterQuery) do(t iterator) bool {
 		return len(val.String()) > 0
 	case reflect.Float64:
 		pt := getNodePosition(f.Input)
-		return int(val.Float()) == pt
+		return val.Float() == float64(pt)
 	default:
 		if f.Predicate != nil {
 			return f.Predicate.Select(t) != nil
@@ -809,6 +1067,12 @@ func (f *filterQuery) Select(t iterator) NodeNavigator {
 	if f.positmap == nil {
 		f.positmap = make(map[int]int)
 	}
+	// The predicate is evaluated with t.Current() moved to each node. Move it
+	// back afterwards, so the other operands of an expression like
+	// tag[@k] = @id are still evaluated against the original context node.
+	if f.ctx == nil || !f.ctx.MoveTo(t.Current()) {
+		f.ctx = t.Current().Copy()
+	}
 	for {
 
 		node := f.Input.Select(t)
@@ -818,7 +1082,9 @@ func (f *filterQuery) Select(t iterator) NodeNavigator {
 		node = node.Copy()
 
 		t.Current().MoveTo(node)
-		if f.do(t) {
+		ok := f.do(t)
+		t.Current().MoveTo(f.ctx)
+		if ok {
 			// fix https://github.com/antchfx/htmlquery/issues/26
 			// Calculate and keep the each of matching node's position in the same depth.
 			level := getNodeDepth(f.Input)
@@ -837,7 +1103,7 @@ func (f *filterQuery) Evaluate(t iterator) interface{} {
 }
 
 func (f *filterQuery) Clone() query {
-	return &filterQuery{Input: f.Input.Clone(), Predicate: f.Predicate.Clone()}
+	return &filterQuery{Input: f.Input.Clone(), Predicate: f.Predicate.Clone(), Positional: f.Positional}
 }
 
 func (f *filterQuery) ValueType() resultType {
@@ -1018,8 +1284,17 @@ func (n *numericQuery) Select(t iterator) NodeNavigator {
 }
 
 func (n *numericQuery) Evaluate(t iterator) interface{} {
-	m := n.Left.Evaluate(t)
-	k := n.Right.Evaluate(t)
+	// Snapshot the operator's context so each operand evaluates and coerces
+	// against equivalent context. filterQuery (predicates) mutates t.Current()
+	// while selecting the left operand; without restore, a context-sensitive
+	// right operand (e.g. count(self::*)) observes the moved navigator.
+	// Eager asNumber materializes node-set coercion before restore so Do's
+	// lazy conversion cannot re-Select against the wrong context either.
+	root := t.Current().Copy()
+	m := asNumber(t, n.Left.Evaluate(t))
+	t.Current().MoveTo(root)
+	k := asNumber(t, n.Right.Evaluate(t))
+	t.Current().MoveTo(root)
 	return n.Do(t, m, k)
 }
 
@@ -1086,7 +1361,7 @@ func (b *booleanQuery) Select(t iterator) NodeNavigator {
 			}
 			for _, k := range m {
 				for _, j := range n {
-					if k == j {
+					if nodeID(k) == nodeID(j) {
 						list = append(list, k)
 					}
 				}
@@ -1141,18 +1416,14 @@ type unionQuery struct {
 func (u *unionQuery) Select(t iterator) NodeNavigator {
 	if u.iterator == nil {
 		var list []NodeNavigator
-		var m = make(map[uint64]bool)
 		root := t.Current().Copy()
 		for {
 			node := u.Left.Select(t)
 			if node == nil {
 				break
 			}
-			code := getHashCode(node.Copy())
-			if _, ok := m[code]; !ok {
-				m[code] = true
-				list = append(list, node.Copy())
-			}
+			list = append(list, node.Copy())
+
 		}
 		t.Current().MoveTo(root)
 		for {
@@ -1160,11 +1431,12 @@ func (u *unionQuery) Select(t iterator) NodeNavigator {
 			if node == nil {
 				break
 			}
-			code := getHashCode(node.Copy())
-			if _, ok := m[code]; !ok {
-				m[code] = true
-				list = append(list, node.Copy())
-			}
+			list = append(list, node.Copy())
+		}
+		// A union is a node-set; return it in document order. If only one
+		// operand selected nodes, keep that operand's order unchanged.
+		if len(list) > 1 {
+			list = sortAndDedupNodes(list)
 		}
 		var i int
 		u.iterator = func() NodeNavigator {
@@ -1198,41 +1470,61 @@ func (u *unionQuery) Properties() queryProp {
 	return queryProps.Merge
 }
 
-type lastFuncQuery struct {
-	buffer  []NodeNavigator
-	counted bool
+// bufferedQuery reads every node of Input before returning the first one,
+// so that last() in the predicate that filters it can ask for the context
+// size. Evaluate starts a new node-set, as a mergeQuery does for each
+// context node.
+type bufferedQuery struct {
+	buffer []NodeNavigator
+	read   bool
+	posit  int
 
 	Input query
 }
 
-func (q *lastFuncQuery) Select(t iterator) NodeNavigator {
-	return nil
-}
-
-func (q *lastFuncQuery) Evaluate(t iterator) interface{} {
-	if !q.counted {
-		for {
-			node := q.Input.Select(t)
-			if node == nil {
-				break
-			}
-			q.buffer = append(q.buffer, node.Copy())
-		}
-		q.counted = true
+func (q *bufferedQuery) fill(t iterator) {
+	if q.read {
+		return
 	}
-	return float64(len(q.buffer))
+	for node := q.Input.Select(t); node != nil; node = q.Input.Select(t) {
+		q.buffer = append(q.buffer, node.Copy())
+	}
+	q.read = true
 }
 
-func (q *lastFuncQuery) Clone() query {
-	return &lastFuncQuery{Input: q.Input.Clone()}
+func (q *bufferedQuery) Select(t iterator) NodeNavigator {
+	q.fill(t)
+	if q.posit >= len(q.buffer) {
+		return nil
+	}
+	q.posit++
+	return q.buffer[q.posit-1]
 }
 
-func (q *lastFuncQuery) ValueType() resultType {
-	return xpathResultType.Number
+func (q *bufferedQuery) Evaluate(t iterator) interface{} {
+	q.Input.Evaluate(t)
+	q.buffer, q.read, q.posit = nil, false, 0
+	return q
 }
 
-func (q *lastFuncQuery) Properties() queryProp {
-	return queryProps.Merge
+func (q *bufferedQuery) Clone() query {
+	return &bufferedQuery{Input: q.Input.Clone()}
+}
+
+func (q *bufferedQuery) ValueType() resultType {
+	return xpathResultType.NodeSet
+}
+
+func (q *bufferedQuery) Properties() queryProp {
+	return q.Input.Properties()
+}
+
+func (q *bufferedQuery) position() int {
+	return q.posit
+}
+
+func (q *bufferedQuery) contextSize() int {
+	return len(q.buffer)
 }
 
 type descendantOverDescendantQuery struct {
@@ -1240,6 +1532,7 @@ type descendantOverDescendantQuery struct {
 	level       int
 	posit       int
 	currentNode NodeNavigator
+	table       map[uint64]bool
 
 	Input     query
 	MatchSelf bool
@@ -1274,7 +1567,7 @@ func (d *descendantOverDescendantQuery) Select(t iterator) NodeNavigator {
 			}
 			d.currentNode = node.Copy()
 			d.posit = 0
-			if d.MatchSelf && d.Predicate(d.currentNode) {
+			if d.MatchSelf && d.Predicate(d.currentNode) && firstVisit(&d.table, d.currentNode) {
 				d.posit = 1
 				return d.currentNode
 			}
@@ -1283,7 +1576,7 @@ func (d *descendantOverDescendantQuery) Select(t iterator) NodeNavigator {
 			continue
 		}
 		for ok := true; ok; ok = d.moveToFirstChild() {
-			if d.Predicate(d.currentNode) {
+			if d.Predicate(d.currentNode) && firstVisit(&d.table, d.currentNode) {
 				d.posit++
 				return d.currentNode
 			}
@@ -1293,6 +1586,7 @@ func (d *descendantOverDescendantQuery) Select(t iterator) NodeNavigator {
 
 func (d *descendantOverDescendantQuery) Evaluate(t iterator) interface{} {
 	d.Input.Evaluate(t)
+	d.table = nil
 	return d
 }
 
@@ -1320,39 +1614,41 @@ type mergeQuery struct {
 }
 
 func (m *mergeQuery) Select(t iterator) NodeNavigator {
-	for {
-		if m.iterator == nil {
+	if m.iterator == nil {
+		var list []NodeNavigator
+		for {
 			root := m.Input.Select(t)
 			if root == nil {
-				return nil
+				break
 			}
 			m.Child.Evaluate(t)
 			root = root.Copy()
 			t.Current().MoveTo(root)
-			var list []NodeNavigator
 			for node := m.Child.Select(t); node != nil; node = m.Child.Select(t) {
 				list = append(list, node.Copy())
 			}
-			i := 0
-			m.iterator = func() NodeNavigator {
-				if i >= len(list) {
-					return nil
-				}
-				result := list[i]
-				i++
-				return result
-			}
 		}
 
-		if node := m.iterator(); node != nil {
-			return node
+		if len(list) > 1 {
+			list = sortAndDedupNodes(list)
 		}
-		m.iterator = nil
+
+		i := 0
+		m.iterator = func() NodeNavigator {
+			if i >= len(list) {
+				return nil
+			}
+			result := list[i]
+			i++
+			return result
+		}
 	}
+	return m.iterator()
 }
 
 func (m *mergeQuery) Evaluate(t iterator) interface{} {
 	m.Input.Evaluate(t)
+	m.iterator = nil
 	return m
 }
 
@@ -1368,49 +1664,197 @@ func (m *mergeQuery) Properties() queryProp {
 	return queryProps.Position | queryProps.Count | queryProps.Cached | queryProps.Merge
 }
 
+// firstVisit records n in table and reports whether it was not there yet.
+// An input axis can overlap across different context nodes (e.g. //div//a with
+// nested div elements), and a node-set must not contain a node twice.
+func firstVisit(table *map[uint64]bool, n NodeNavigator) bool {
+	if *table == nil {
+		*table = make(map[uint64]bool)
+	}
+	id := nodeID(n)
+	if (*table)[id] {
+		return false
+	}
+	(*table)[id] = true
+	return true
+}
+
+// https://github.com/antchfx/xpath/issues/185
+func nodeID(n NodeNavigator) uint64 {
+	if p, ok := n.(NodeIdentity); ok {
+		return p.Identity()
+	}
+	// Fallback for implementations that do not implement NodeIdentity.
+	return getHashCode(n)
+}
+
+var hashBufferPool = sync.Pool{
+	New: func() interface{} {
+		return &bytes.Buffer{}
+	},
+}
+
 func getHashCode(n NodeNavigator) uint64 {
-	var sb bytes.Buffer
+	n = n.Copy()
+	buf := hashBufferPool.Get().(*bytes.Buffer)
+	defer func() {
+		buf.Reset()
+		hashBufferPool.Put(buf)
+	}()
+	writeString := func(s string) {
+		var l [4]byte
+		binary.LittleEndian.PutUint32(l[:], uint32(len(s)))
+		buf.Write(l[:])
+		buf.WriteString(s)
+	}
+	writeUint32 := func(v uint32) {
+		var l [4]byte
+		binary.LittleEndian.PutUint32(l[:], v)
+		buf.Write(l[:])
+	}
+
 	switch n.NodeType() {
 	case AttributeNode, TextNode, CommentNode:
-		sb.WriteString(n.LocalName())
-		sb.WriteByte('=')
-		sb.WriteString(n.Value())
+		buf.WriteByte(byte(n.NodeType()))
+		writeString(n.LocalName())
+		writeString(n.Value())
 		// https://github.com/antchfx/htmlquery/issues/25
-		d := 1
+		d := uint32(1)
 		for n.MoveToPrevious() {
 			d++
 		}
-		sb.WriteByte('-')
-		sb.WriteString(strconv.Itoa(d))
+		writeUint32(d)
 		for n.MoveToParent() {
 			d = 1
 			for n.MoveToPrevious() {
 				d++
 			}
-			sb.WriteByte('-')
-			sb.WriteString(strconv.Itoa(d))
+			writeUint32(d)
 		}
 	case ElementNode:
-		sb.WriteString(n.Prefix() + n.LocalName())
-		d := 1
+		writeString(n.Prefix())
+		writeString(n.LocalName())
+
+		d := uint32(1)
 		for n.MoveToPrevious() {
 			d++
 		}
-		sb.WriteByte('-')
-		sb.WriteString(strconv.Itoa(d))
+		writeUint32(d)
 
 		for n.MoveToParent() {
 			d = 1
 			for n.MoveToPrevious() {
 				d++
 			}
-			sb.WriteByte('-')
-			sb.WriteString(strconv.Itoa(d))
+			writeUint32(d)
 		}
 	}
+
 	h := fnv.New64a()
-	h.Write(sb.Bytes())
+	h.Write(buf.Bytes())
 	return h.Sum64()
+}
+
+// getNodeOrderKey returns the sibling index of each ancestor of n from
+// the root down to n. An attribute gets an extra -1 so that it sorts after
+// its element and before the element's children.
+func getNodeOrderKey(n NodeNavigator) []int {
+	var key []int
+	if n.NodeType() == AttributeNode {
+		key = append(key, -1)
+		n.MoveToParent()
+	}
+	for {
+		d := 0
+		for n.MoveToPrevious() {
+			d++
+		}
+		key = append(key, d)
+		if !n.MoveToParent() {
+			break
+		}
+	}
+	for i, j := 0, len(key)-1; i < j; i, j = i+1, j-1 {
+		key[i], key[j] = key[j], key[i]
+	}
+	return key
+}
+
+// firstNodeInDocumentOrder applies the XPath scalar-conversion rule without
+// changing reverse-axis predicate order. Forward queries keep their cheap
+// first-node path; reverse axes must consider every selected node.
+func firstNodeInDocumentOrder(t iterator, q query) NodeNavigator {
+	order := q
+	for {
+		group, ok := order.(*groupQuery)
+		if !ok {
+			break
+		}
+		order = group.Input
+	}
+	reverse := order.Properties()&queryProps.Reverse != 0
+	if merge, ok := order.(*mergeQuery); ok {
+		reverse = merge.Child.Properties()&queryProps.Reverse != 0
+	}
+	first := q.Select(t)
+	if first == nil || !reverse {
+		return first
+	}
+	nodes := []NodeNavigator{first.Copy()}
+	for node := q.Select(t); node != nil; node = q.Select(t) {
+		nodes = append(nodes, node.Copy())
+	}
+	sortAndDedupNodes(nodes)
+	return nodes[0]
+}
+
+// sortAndDedupNodes sorts nodes in document order and removes duplicates
+// in a single pass, without using a hash map.
+func sortAndDedupNodes(nodes []NodeNavigator) []NodeNavigator {
+	n := len(nodes)
+	if n <= 1 {
+		return nodes
+	}
+
+	keys := make([][]int, n)
+	for i, node := range nodes {
+		keys[i] = getNodeOrderKey(node.Copy())
+	}
+	sort.Stable(nodesByOrder{nodes, keys})
+	var table map[uint64]bool
+	w := 0
+	for i := 0; i < n; i++ {
+		if !firstVisit(&table, nodes[i]) {
+			continue
+		}
+		if w != i {
+			nodes[w] = nodes[i]
+		}
+		w++
+	}
+	return nodes[:w]
+}
+
+type nodesByOrder struct {
+	nodes []NodeNavigator
+	keys  [][]int
+}
+
+func (s nodesByOrder) Len() int { return len(s.nodes) }
+
+func (s nodesByOrder) Swap(i, j int) {
+	s.nodes[i], s.nodes[j] = s.nodes[j], s.nodes[i]
+	s.keys[i], s.keys[j] = s.keys[j], s.keys[i]
+}
+
+func (s nodesByOrder) Less(i, j int) bool {
+	a, b := s.keys[i], s.keys[j]
+	for k := 0; k < len(a) && k < len(b); k++ {
+		if a[k] != b[k] {
+			return a[k] < b[k]
+		}
+	}
+	return len(a) < len(b)
 }
 
 func getNodePosition(q query) int {
@@ -1421,6 +1865,19 @@ func getNodePosition(q query) int {
 		return count.position()
 	}
 	return 1
+}
+
+// getContextSize returns the number of nodes the query q selects for its
+// current context node, which is the context size last() returns, and
+// whether q can count them.
+func getContextSize(q query) (int, bool) {
+	type contextSize interface {
+		contextSize() int
+	}
+	if s, ok := q.(contextSize); ok {
+		return s.contextSize(), true
+	}
+	return 0, false
 }
 
 func getNodeDepth(q query) int {
